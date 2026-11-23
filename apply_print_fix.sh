@@ -2,7 +2,8 @@
 # Put the Brother print fix into a PdfCraft checkout (or a GridCraft one: the Windows build of
 # kcobelli-pixel/gridcraft-italiano runs this script too). The root cause first: winprint builds the
 # PrintTicket from the driver's default one, so the driver's own JobPrintSpeed isn't duplicated
-# (patches/winprint-ticket.patch, upstream ArcticLampyrid/winprint.rs 1516b36ef). As a safety net,
+# (patches/winprint-ticket.patch, upstream ArcticLampyrid/winprint.rs 1516b36ef; on a winprint that
+# already has PrintTicket::from_dev_mode, patches/winprint-ticket-default-for.patch). As a safety net,
 # craft-print prints through GDI when the driver still refuses the XPS job
 # (patches/craft-print.patch, storytold/craft-libs#188) with winprint's GdiPdfPrinter
 # (patches/winprint-gdi.patch, storytold/winprint.rs#6). All are applied to the exact revisions
@@ -65,7 +66,10 @@ fi
 
 git -C "$work/craft-libs" apply --3way "$here/patches/craft-print.patch"
 git -C "$work/winprint" apply --3way "$here/patches/winprint-gdi.patch"
-git -C "$work/winprint" apply --3way "$here/patches/winprint-ticket.patch"
+# winprint 72951d7 (PdfCraft 0.22.0) has its own PrintTicket::from_dev_mode: only default_for is added.
+ticket_patch=winprint-ticket.patch
+grep -qs 'pub fn from_dev_mode' "$work/winprint/src/ticket/print_ticket.rs" && ticket_patch=winprint-ticket-default-for.patch
+git -C "$work/winprint" apply --3way "$here/patches/$ticket_patch"
 
 # The fallback reads the HRESULT inside winprint's errors.
 toml="$work/craft-libs/crates/print/Cargo.toml"
