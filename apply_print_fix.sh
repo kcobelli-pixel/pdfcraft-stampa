@@ -65,6 +65,8 @@ if grep -rqsE 'GdiPdfPrinter|falls_back_to_gdi' "$work/craft-libs/crates/print/s
 fi
 
 git -C "$work/craft-libs" apply --3way "$here/patches/craft-print.patch"
+# The module line goes at the end of lib.rs, whose first lines upstream keeps changing (GridCraft 0.20.0).
+printf '\n#[cfg(any(test, windows))]\nmod fallback;\n' >> "$work/craft-libs/crates/print/src/lib.rs"
 git -C "$work/winprint" apply --3way "$here/patches/winprint-gdi.patch"
 # winprint 72951d7 (PdfCraft 0.22.0) has its own PrintTicket::from_dev_mode: only default_for is added.
 ticket_patch=winprint-ticket.patch
