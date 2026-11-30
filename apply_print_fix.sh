@@ -86,11 +86,42 @@ if grep -qE '^\[patch\."https://github.com/storytold/(craft-libs|winprint\.rs)"\
   echo "$pdf/Cargo.toml already patches craft-libs or winprint: check by hand" >&2
   exit 1
 fi
-cat >> "$pdf/Cargo.toml" <<'EOF'
+# craft-print 0a6e42b (PdfCraft 0.23.0) takes its sibling crates by path: every craft-libs crate
+# the checkout uses must come from ../print-fix too, or the build gets two copies of each.
+crate_dirs="$(find "$work/craft-libs" -name Cargo.toml -not -path '*/target/*' -exec awk '
+  /^\[package\]/ { p = 1; next } /^\[/ { p = 0 }
+  p && $1 == "name" { gsub(/"/, "", $3); print $3 "\t" FILENAME; p = 0 }' {} +)"
+crate_path() {
+  local dir
+  dir="$(awk -F '\t' -v n="$1" '$1 == n { print $2; exit }' <<<"$crate_dirs")"
+  [ -n "$dir" ] || return 1
+  dir="${dir#"$work/craft-libs/"}"
+  echo "../print-fix/craft-libs/${dir%/Cargo.toml}"
+}
+# The checkout's own [patch.crates-io] lines that take a crate from craft-libs at the same
+# revision (hayro-jbig2 in PdfCraft 0.23.0) must point at ../print-fix as well.
+git_line="{ git = \"https://github.com/storytold/craft-libs\", rev = \"$craft_libs_rev\" }"
+rewritten=""
+while read -r name; do
+  path="$(crate_path "$name")" || continue
+  awk -v from="$name = $git_line" -v to="$name = { path = \"$path\" }" \
+    '$0 == from { $0 = to } { print }' "$pdf/Cargo.toml" > "$pdf/Cargo.toml.new"
+  mv "$pdf/Cargo.toml.new" "$pdf/Cargo.toml"
+  rewritten="$rewritten $name "
+done < <(grep -F " = $git_line" "$pdf/Cargo.toml" | awk '{ print $1 }')
+craft_libs_patch="$(awk -v src="source = \"git+https://github.com/storytold/craft-libs?rev=$craft_libs_rev#" '
+  /^name = / { gsub(/"/, "", $3); name = $3 } index($0, src) == 1 { print name }' "$lock" | sort -u |
+  while read -r name; do
+    [[ "$rewritten" != *" $name "* ]] || continue
+    path="$(crate_path "$name")" || continue
+    echo "$name = { path = \"$path\" }"
+  done)"
+grep -q '^craft-print = ' <<<"$craft_libs_patch" || { echo "craft-print not found in $work/craft-libs" >&2; exit 1; }
+cat >> "$pdf/Cargo.toml" <<EOF
 
 # pdfcraft-stampa: the Brother print fix (GDI fallback), from ../print-fix.
 [patch."https://github.com/storytold/craft-libs"]
-craft-print = { path = "../print-fix/craft-libs/crates/print" }
+$craft_libs_patch
 
 [patch."https://github.com/storytold/winprint.rs"]
 winprint = { path = "../print-fix/winprint" }
@@ -103,6 +134,12 @@ if grep -A2 'name = "craft-print"' "$lock" | grep -q '^source = "git+'; then
   echo "Cargo.lock still takes craft-print from git: the [patch] was not used" >&2
   exit 1
 fi
+# No crate twice: a path copy from ../print-fix next to its git copy breaks the build.
+twice="$(awk -v src="source = \"git+https://github.com/storytold/craft-libs?rev=$craft_libs_rev#" '
+  function done() { if (n != "") { if (git) g[n] = 1; else if (!other) p[n] = 1 } n = ""; git = 0; other = 0 }
+  /^\[\[package\]\]/ { done() } /^name = / { n = $3 } index($0, src) == 1 { git = 1 } /^source = / { other = 1 }
+  END { done(); for (k in g) if (k in p) print k }' "$lock")"
+[ -z "$twice" ] || { echo "two copies of $(echo $twice) in $lock" >&2; exit 1; }
 # The fallback downcasts winprint's errors to craft-print's windows_result::Error: with two
 # versions of the crate it would compile and never fire.
 versions="$(cd "$pdf" && cargo tree --locked -p craft-print --target x86_64-pc-windows-msvc -e normal --prefix none |
