@@ -20,6 +20,9 @@ on:
       tag:
         description: 'PdfCraft tag, e.g. v0.14.0 (empty: the latest release)'
         required: false
+      rebuild:
+        description: 'Platforms to build again even if published, e.g. windows or windows,mac (a patch fixed since)'
+        required: false
 
 permissions: {}
 
@@ -43,6 +46,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_REBUILD: ${{ inputs.rebuild }}
         run: |
           tag="${INPUT_TAG:-$(gh release view -R storytold/pdfcraft --json tagName --jq .tagName)}"
           # The tag comes from upstream: only plain release tags reach a shell or a file name.
@@ -65,11 +69,13 @@ jobs:
                 awk -v n="$2" 'length($1) == 64 && $1 ~ /^[0-9a-f]+$/ && ($2 == n || $2 == "*" n) { f = 1 } END { exit !f }' <<<"$sums"
             }
           }
+          # Named in the rebuild input: built again whatever is published.
+          again() { [[ ",${INPUT_REBUILD// /}," == *",$1,"* ]]; }
           legs='[]'
-          if ! done_for windows "pdfcraft-$v-windows-x64.msi"; then
+          if again windows || ! done_for windows "pdfcraft-$v-windows-x64.msi"; then
             legs="$(jq -c '. + [{"os": "windows-latest", "platform": "windows", "targets": "x86_64-pc-windows-msvc", "artifact": "release-windows-x64", "binary": "target/x86_64-pc-windows-msvc/release/pdfcraft.exe"}]' <<<"$legs")"
           fi
-          if ! done_for mac "pdfcraft-$v-macos-universal.dmg"; then
+          if again mac || ! done_for mac "pdfcraft-$v-macos-universal.dmg"; then
             legs="$(jq -c '. + [{"os": "macos-15", "platform": "mac", "targets": "aarch64-apple-darwin, x86_64-apple-darwin", "artifact": "release-macos", "binary": "target/macos-package/PdfCraft.app/Contents/MacOS/PdfCraft"}]' <<<"$legs")"
           fi
           build="$(jq -r 'if length > 0 then "true" else "false" end' <<<"$legs")"
@@ -88,7 +94,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    # The macOS universal build of PdfCraft 0.23 compiles twice and takes over two hours.
+    timeout-minutes: 240
     permissions:
       contents: read
     env:
