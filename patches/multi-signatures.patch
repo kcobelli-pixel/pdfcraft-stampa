@@ -1,97 +1,116 @@
-diff --git a/apps/pdfcraft-web/src/main.rs b/apps/pdfcraft-web/src/main.rs
-index ffa5a060..96a8a1dd 100644
---- a/apps/pdfcraft-web/src/main.rs
-+++ b/apps/pdfcraft-web/src/main.rs
-@@ -20,6 +20,9 @@ fn main() {
-                     if let Some(json) = cc.storage.and_then(|s| s.get_string("pdfcraft").or_else(|| s.get_string("printcraft"))) {
-                         app.restore(&json);
-                     }
-+                    if let Some(json) = cc.storage.and_then(|s| s.get_string(PdfCraftApp::MORE_SIGNATURES_KEY)) {
-+                        app.restore_more_signatures(&json);
-+                    }
-                     // `?file=<url>` opens a PDF from a URL (same-origin or CORS-enabled).
-                     if let Some(url) = query_param("file") {
-                         let inbox = app.startup_inbox.clone();
-diff --git a/apps/pdfcraft/src/main.rs b/apps/pdfcraft/src/main.rs
-index be2290d2..ae38c955 100644
---- a/apps/pdfcraft/src/main.rs
-+++ b/apps/pdfcraft/src/main.rs
-@@ -405,6 +405,9 @@ fn app_creator<'a>(
-         if let Some(json) = cc.storage.and_then(|s| s.get_string("pdfcraft").or_else(|| s.get_string(LEGACY_STORAGE_KEY))) {
-             app.restore(&json);
-         }
-+        if let Some(json) = cc.storage.and_then(|s| s.get_string(pdfcraft_ui_egui::PdfCraftApp::MORE_SIGNATURES_KEY)) {
-+            app.restore_more_signatures(&json);
-+        }
-         app.window_state = pdfcraft_ui_egui::window_state::WindowState::started_with(cc.storage);
-         app.integrated_titlebar = integrated;
-         app.window_controls = window_controls;
 diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
-index 04dbd194..b78d9b80 100644
+index 56a1b9c85aedbaae4bc6f48e0e327db5124c0425..e82c9789f004f9280dff54e6f5e3793b972aeab0 100644
 --- a/crates/ui-egui/src/app.rs
 +++ b/crates/ui-egui/src/app.rs
-@@ -286,6 +286,8 @@ impl PdfCraftApp {
+@@ -500,6 +500,8 @@ impl PdfCraftApp {
              export_status: None,
              signature: None,
              initials: None,
 +            more_signatures: Default::default(),
-+            more_signature_previews: Default::default(),
-             signature_draft: Default::default(),
-             signature_preview: None,
-             signature_photo: None,
-@@ -447,6 +449,7 @@ impl eframe::App for PdfCraftApp {
-             self.window_state.keep(storage, minimized);
-         }
-         storage.set_string("pdfcraft", self.persist());
-+        storage.set_string(Self::MORE_SIGNATURES_KEY, self.persist_more_signatures());
-     }
- 
-     /// Each frame's work before drawing: opens, operating-system and control-channel requests,
++            adding_signature: false,
+             sign_graphic: sign_ui::SignGraphic::Name,
+             comment_props: None,
+             redact_prefs: RedactPrefs::default(),
 diff --git a/crates/ui-egui/src/app/prefs.rs b/crates/ui-egui/src/app/prefs.rs
-index 1a8c2d26..6aafc35c 100644
+index 2c53ba1b2a63daa5251a329437ae26a7082f3f1a..02706db4a97d02ea0a599a0b2119f89c00266fa7 100644
 --- a/crates/ui-egui/src/app/prefs.rs
 +++ b/crates/ui-egui/src/app/prefs.rs
-@@ -167,6 +167,35 @@ impl PdfCraftApp {
-         v.to_string()
-     }
- 
-+    /// The eframe storage key for the further saved signatures. Official builds rewrite "pdfcraft"
-+    /// without them but keep keys they don't know, so the extras survive running one.
-+    pub const MORE_SIGNATURES_KEY: &'static str = "pdfcraft_more_signatures";
-+
-+    /// The further saved signatures and initials, stored under [`Self::MORE_SIGNATURES_KEY`].
-+    pub fn persist_more_signatures(&self) -> String {
-+        serde_json::json!({ "signatures": self.more_signatures[0], "initials": self.more_signatures[1] }).to_string()
-+    }
-+
-+    /// Reads [`Self::persist_more_signatures`], after [`Self::restore`]. Each entry on its own: a
-+    /// damaged image or a non-finite stroke drops only itself. With none in use (an official
-+    /// build removed it), the first further one takes its place.
-+    pub fn restore_more_signatures(&mut self, json: &str) {
-+        let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return };
-+        for (i, key) in ["signatures", "initials"].into_iter().enumerate() {
-+            self.more_signatures[i] = v[key]
-+                .as_array()
-+                .into_iter()
-+                .flatten()
-+                .filter_map(|s| serde_json::from_value::<fill_sign::SavedSig>(s.clone()).ok())
-+                .filter(|s| !matches!(s, fill_sign::SavedSig::Drawn(st) if st.iter().flatten().flatten().any(|x| !x.is_finite())))
-+                .collect();
-+            let current = if i == 0 { &mut self.signature } else { &mut self.initials };
-+            if current.is_none() && !self.more_signatures[i].is_empty() {
-+                *current = Some(self.more_signatures[i].remove(0));
+@@ -234,6 +234,16 @@ impl PdfCraftApp {
+                 slots.initials = self.initials.clone();
+                 slots
+             }),
++            more_signatures: Some(
++                (0..self.more_signatures.iter().map(Vec::len).max().unwrap_or(0))
++                    .map(|k| {
++                        let mut pair = craft::review::ui::signature::SignatureSettings::default();
++                        pair.signature = self.more_signatures[0].get(k).cloned();
++                        pair.initials = self.more_signatures[1].get(k).cloned();
++                        pair
++                    })
++                    .collect(),
++            ),
+             sign_graphic: Some(self.sign_graphic.clone()),
+             // macOS Keychain and Windows store identities are read from their OS key stores each time.
+             digital_ids: Some(
+@@ -621,6 +631,22 @@ impl PdfCraftApp {
+             self.signature = slots.signature;
+             self.initials = slots.initials;
+         }
++        // Never saved by a 0.23 build with this patch: take the ones an earlier one kept in app.ron.
++        let more = match &s.more_signatures {
++            Some(pairs) => [
++                pairs.iter().filter_map(|p| p.signature.clone()).collect(),
++                pairs.iter().filter_map(|p| p.initials.clone()).collect(),
++            ],
++            None => settings::legacy_more_signatures().unwrap_or_default(),
++        };
++        self.more_signatures = more.map(|list| list.into_iter().filter(crate::fill_sign::is_usable).collect());
++        // An official build removed the one in use: the first further one takes its place.
++        let [signatures, initials] = &mut self.more_signatures;
++        for (current, more) in [(&mut self.signature, signatures), (&mut self.initials, initials)] {
++            if current.is_none() && !more.is_empty() {
++                *current = Some(more.remove(0));
 +            }
 +        }
+         // An unreadable choice (a damaged image) falls back to the name.
+         self.sign_graphic = s.sign_graphic.clone().unwrap_or_default();
+         if let Some(ids) = &s.digital_ids {
+diff --git a/crates/ui-egui/src/app/settings.rs b/crates/ui-egui/src/app/settings.rs
+index df61389541c45ca284141f99d8aa3a83309bf536..d3b0c812cc3be382383a0d22d59ce0ad4c6fdb5f 100644
+--- a/crates/ui-egui/src/app/settings.rs
++++ b/crates/ui-egui/src/app/settings.rs
+@@ -151,6 +151,9 @@ pub struct Signature {
+     /// Both saved slots use screen-space pad coordinates. Absent in 0.23.0 configurations.
+     pub pad_coordinates: Option<bool>,
+     pub signatures: Option<craft::review::ui::signature::SignatureSettings>,
++    /// The further saved signatures and initials, one pair per entry (pdfcraft-stampa). Official
++    /// builds don't read the key, and their saves keep keys they don't know.
++    pub more_signatures: Option<Vec<craft::review::ui::signature::SignatureSettings>>,
+     pub sign_graphic: Option<crate::sign_ui::SignGraphic>,
+     pub digital_ids: Option<Vec<crate::DigitalIdEntry>>,
+     /// PEM text of each trusted certificate.
+@@ -398,6 +401,28 @@ fn legacy_search_respects_the_selected_profile() {
+     assert_eq!(resolve(Rule::Platform, Some(profile.clone())).first(), Some(&profile));
+ }
+ 
++/// The further saved signatures an earlier pdfcraft-stampa build kept in `app.ron` (eframe key
++/// `pdfcraft_more_signatures`, JSON `{"signatures": [..], "initials": [..]}`), from the first folder
++/// that has them; each entry reads on its own.
++pub fn legacy_more_signatures() -> Option<[Vec<craft::review::SavedSignature>; 2]> {
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        legacy_folders(resolution()).iter().find_map(|folder| {
++            let text = std::fs::read_to_string(folder.join("app.ron")).ok()?;
++            let json = craft::window::restore::legacy::eframe_app_ron_entry(&text, "pdfcraft_more_signatures")?;
++            let v = serde_json::from_str::<Value>(&json).ok()?;
++            let read = |key: &str| -> Vec<craft::review::SavedSignature> {
++                v[key].as_array().into_iter().flatten().filter_map(crate::fill_sign::legacy_saved).collect()
++            };
++            Some([read("signatures"), read("initials")])
++        })
 +    }
++    #[cfg(target_arch = "wasm32")]
++    {
++        None
++    }
++}
 +
-     /// Restore state written by `persist`. Unknown or malformed data is ignored.
-     pub fn restore(&mut self, json: &str) {
-         let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return };
+ /// The `app.ron` of each folder, a PdfCraft entry then a PrintCraft entry, in folder order.
+ pub fn legacy_files_in(folders: &[PathBuf]) -> Vec<LegacyFile<PdfCraftSettings>> {
+     folders
+@@ -706,6 +731,7 @@ pub fn import_json(text: &str) -> (PdfCraftSettings, Vec<SectionError>) {
+         Signature {
+             pad_coordinates: Some(true),
+             signatures,
++            more_signatures: None,
+             sign_graphic,
+             digital_ids: r.list("digital_ids"),
+             trusted: r.list("trusted"),
 diff --git a/crates/ui-egui/src/commands.rs b/crates/ui-egui/src/commands.rs
-index 7c0df877..e4ff3886 100644
+index 9cb58b91c2098560306b66047c1d68e36a4a3ffd..b88b745fe5ea2419a1cca1170389decea6a07038 100644
 --- a/crates/ui-egui/src/commands.rs
 +++ b/crates/ui-egui/src/commands.rs
-@@ -697,8 +697,9 @@ impl PdfCraftApp {
+@@ -948,8 +948,9 @@ impl PdfCraftApp {
                      &[("tool", &crate::i18n::in_sentence(tl!(tool.label())))],
                  );
              }
@@ -102,129 +121,174 @@ index 7c0df877..e4ff3886 100644
 +            "sign.fill.initials.remove" => self.initials = (!self.more_signatures[1].is_empty()).then(|| self.more_signatures[1].remove(0)),
              "sign.fill.signature.change" | "sign.fill.initials.change" => {
                  let initials = id == "sign.fill.initials.change";
-                 let saved = if initials { self.initials.as_ref() } else { self.signature.as_ref() };
-diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
-index 7ce76c42..0235391b 100644
---- a/crates/ui-egui/src/dialogs.rs
-+++ b/crates/ui-egui/src/dialogs.rs
-@@ -1352,6 +1352,12 @@ fn dialog_signature(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending)
-     }
-     if req.apply {
-         let d = std::mem::take(&mut app.signature_draft);
-+        // Create (not Change) while one is saved adds another (fill_sign::signature_entries).
-+        if !d.editing
-+            && let Some(old) = if d.initials { app.initials.take() } else { app.signature.take() }
-+        {
-+            app.more_signatures[usize::from(d.initials)].insert(0, old);
-+        }
-         let tool = if d.initials {
-             app.initials = d.saved();
-             crate::fill_sign::FillTool::Initials
+                 let editing = if initials { self.initials.is_some() } else { self.signature.is_some() };
+diff --git a/crates/ui-egui/src/dialogs/signature.rs b/crates/ui-egui/src/dialogs/signature.rs
+index b58f22cd5f013a56e911242474100ce631c6b56b..0347c780e23a2e6dfebeff9535151b89634654ae 100644
+--- a/crates/ui-egui/src/dialogs/signature.rs
++++ b/crates/ui-egui/src/dialogs/signature.rs
+@@ -13,6 +13,7 @@ use crate::fill_sign::scan;
+ /// Opens the signature pad (initials, else the signature), filled from the saved slot when there is one. The draft
+ /// holds a copy, so Cancel leaves the slot alone. `editing` makes the title say Change.
+ pub(crate) fn open(app: &mut PdfCraftApp, initials: bool, editing: bool) {
++    app.adding_signature = false;
+     let mut draft = SignatureDraft::new(initials, &app.comment_prefs.author);
+     let saved = if initials { app.initials.as_ref() } else { app.signature.as_ref() };
+     match saved {
+@@ -36,9 +37,22 @@ pub(crate) fn open(app: &mut PdfCraftApp, initials: bool, editing: bool) {
+     crate::dialogs::host::open(app, SignaturePadDialog::new(draft).scan(tab));
+ }
+ 
++/// Opens an empty signature pad to add another signature (or initials) beside the saved one: Apply keeps
++/// the one in use among the further ones (pdfcraft-stampa).
++pub(crate) fn open_another(app: &mut PdfCraftApp, initials: bool) {
++    let draft = SignatureDraft::new(initials, &app.comment_prefs.author);
++    let tab = scan::tab(app.host.clone(), app.wake.clone());
++    app.adding_signature = true;
++    crate::dialogs::host::open(app, SignaturePadDialog::new(draft).scan(tab));
++}
++
+ /// The pad's answer: Apply stores the slot and selects its Fill & Sign tool; Cancel changes nothing.
+ pub(crate) fn finish(app: &mut PdfCraftApp, result: DialogResult<SignaturePadResult>) {
++    let adding = std::mem::take(&mut app.adding_signature);
+     let DialogResult::Ok(done) = result else { return };
++    if adding && let Some(old) = if done.initials { app.initials.take() } else { app.signature.take() } {
++        app.more_signatures[usize::from(done.initials)].insert(0, old);
++    }
+     let tool = if done.initials {
+         app.initials = Some(done.signature);
+         FillTool::Initials
 diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
-index 380f84a6..9df90752 100644
+index f5fbb80137e02a1527705b2ff54f39d4dec02b20..6ebdb9970b1aaf398b0ad9d5279affd9a8357d04 100644
 --- a/crates/ui-egui/src/lib.rs
 +++ b/crates/ui-egui/src/lib.rs
-@@ -662,6 +662,9 @@ pub struct PdfCraftApp {
-     /// The saved Fill & Sign signature and initials (drawn or typed).
-     pub signature: Option<fill_sign::SavedSig>,
-     pub initials: Option<fill_sign::SavedSig>,
-+    /// Further saved signatures [0] and initials [1]; picking one swaps it with the one above.
-+    pub more_signatures: [Vec<fill_sign::SavedSig>; 2],
-+    pub(crate) more_signature_previews: [Vec<Option<(fill_sign::SavedSig, egui::TextureHandle)>>; 2],
-     /// The Create signature / initials dialog, and its typed preview.
-     pub signature_draft: fill_sign::SigDraft,
-     pub(crate) signature_preview: Option<(fill_sign::SavedSig, egui::TextureHandle)>,
+@@ -713,6 +713,10 @@ pub struct PdfCraftApp {
+     /// The saved Fill & Sign signature and initials (drawn, typed or an image).
+     pub signature: Option<craft::review::SavedSignature>,
+     pub initials: Option<craft::review::SavedSignature>,
++    /// Further saved signatures [0] and initials [1]; picking one swaps it with the one in use.
++    pub more_signatures: [Vec<craft::review::SavedSignature>; 2],
++    /// The signature pad was opened to add another one: Apply keeps the one in use among the further ones.
++    pub(crate) adding_signature: bool,
+     /// What visible digital signatures show on their left.
+     pub sign_graphic: sign_ui::SignGraphic,
+     /// The Comment Properties dialog, while it is open.
 diff --git a/crates/ui-egui/src/tools/fill_sign.rs b/crates/ui-egui/src/tools/fill_sign.rs
-index c7e270fd..ff4f69d6 100644
+index 893c8c05af8edf32c13679e40f9d9f9c366d5852..1917aeb54b4927cf8c28411c00adc86df481d07d 100644
 --- a/crates/ui-egui/src/tools/fill_sign.rs
 +++ b/crates/ui-egui/src/tools/fill_sign.rs
-@@ -402,6 +402,8 @@ pub(crate) fn script_preview(text: &str, w: usize, h: usize) -> egui::ColorImage
- pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp, t: &Tokens) -> Option<&'static str> {
-     ui.set_width(ui.available_width().clamp(240.0, 248.0));
+@@ -278,8 +278,13 @@ pub fn legacy_signatures(v: &serde_json::Value) -> SignatureSettings {
+     slots
+ }
+ 
++/// A saved signature that can be drawn and placed: no stroke point is infinite or NaN.
++pub(crate) fn is_usable(sig: &SavedSignature) -> bool {
++    !matches!(sig, SavedSignature::Drawn(strokes) if strokes.iter().flatten().flatten().any(|v| !v.is_finite()))
++}
++
+ /// One legacy slot: a single-key object `Drawn`, `Typed` or `Image`.
+-fn legacy_saved(v: &serde_json::Value) -> Option<SavedSignature> {
++pub(crate) fn legacy_saved(v: &serde_json::Value) -> Option<SavedSignature> {
+     let (kind, value) = v.as_object()?.iter().next()?;
+     match kind.as_str() {
+         "Drawn" => legacy_drawn(value),
+@@ -554,6 +559,10 @@ struct Slot<'a> {
+     change_id: &'static str,
+     remove_id: &'static str,
+     on: bool,
++    /// A further saved one (pdfcraft-stampa): its row (0 signature, 1 initials) and index, and the
++    /// " 2", " 3"... that keeps each card's name its own.
++    more: Option<(usize, usize)>,
++    n: String,
+ }
+ 
+ /// Saved previews and add/remove controls, shared by the left panel and quick-tool picker. Returns
+@@ -566,14 +575,20 @@ pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp)
+     ];
      let mut command = None;
-+    // A further saved one clicked: (row, index, removed), applied once nothing is borrowed.
-+    let mut more = None;
-     for (i, (saved, what, use_id, change_id, remove_id)) in [
-         (app.signature.as_ref(), "signature", "sign.fill.signature", "sign.fill.signature.change", "sign.fill.signature.remove"),
-         (app.initials.as_ref(), "initials", "sign.fill.initials", "sign.fill.initials.change", "sign.fill.initials.remove"),
-@@ -416,35 +418,62 @@ pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp,
+     let mut shown = Vec::new();
+-    for (saved, what, use_id, change_id, remove_id, tool) in slots {
++    let mut another = Vec::new();
++    for (i, (saved, what, use_id, change_id, remove_id, tool)) in slots.into_iter().enumerate() {
+         let Some(saved) = saved else {
+             if craft::ui::buttons::Button::new(label("Add {what}", what)).icon(IconId::new("plus")).show(ui).clicked() {
+                 command = Some(use_id);
              }
              continue;
          };
--        let on = app.quick_tool == crate::QuickTool::Fill(if i == 0 { FillTool::Signature } else { FillTool::Initials });
--        let wash = ui.painter().add(egui::Shape::Noop);
--        let row = ui.horizontal(|ui| {
--            let (rect, response) = ui.allocate_exact_size(vec2((ui.available_width() - 68.0).max(140.0), 52.0), Sense::click());
--            let use_label = label("Use {what}");
--            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, use_label.clone()));
--            let painter = ui.painter_at(rect);
--            painter.rect_filled(rect, CornerRadius::same(4), Color32::WHITE);
--            painter.rect_stroke(
--                rect,
--                CornerRadius::same(4),
--                Stroke::new(1.0, if on || response.hovered() { t.accent } else { t.border }),
--                egui::StrokeKind::Inside,
--            );
--            paint_saved(ui, rect.shrink(8.0), saved, &mut app.saved_signature_previews[i], &format!("saved-{what}"));
--            if crate::theme::hand(response).on_hover_text(label("Place saved {what}")).clicked() {
--                command = Some(use_id);
--            }
--            if crate::icons::button(ui, "pencil", 26.0, false, &label("Change {what}")).clicked() {
--                command = Some(change_id);
--            }
--            if crate::icons::button(ui, "x", 26.0, false, &label("Remove saved {what}")).clicked() {
--                command = Some(remove_id);
-+        let armed = app.quick_tool == crate::QuickTool::Fill(if i == 0 { FillTool::Signature } else { FillTool::Initials });
-+        app.more_signature_previews[i].resize_with(app.more_signatures[i].len(), || None);
-+        // The one in use, then the further ones, numbered from 2 so each card's name is its own.
-+        let others = app.more_signatures[i].iter().zip(app.more_signature_previews[i].iter_mut()).enumerate();
-+        for (k, (saved, cache)) in std::iter::once((None, (saved, &mut app.saved_signature_previews[i]))).chain(others.map(|(k, c)| (Some(k), c))) {
-+            let n = k.map_or(String::new(), |k| format!(" {}", k + 2));
-+            let label = |template: &str| label(template) + &n;
-+            // The armed tool places the one in use, so only its card is marked.
-+            let on = armed && k.is_none();
-+            let wash = ui.painter().add(egui::Shape::Noop);
-+            let row = ui.horizontal(|ui| {
-+                let (rect, response) = ui.allocate_exact_size(vec2((ui.available_width() - 68.0).max(140.0), 52.0), Sense::click());
-+                let use_label = label("Use {what}");
-+                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, use_label.clone()));
-+                let painter = ui.painter_at(rect);
-+                painter.rect_filled(rect, CornerRadius::same(4), Color32::WHITE);
-+                painter.rect_stroke(
-+                    rect,
-+                    CornerRadius::same(4),
-+                    Stroke::new(1.0, if on || response.hovered() { t.accent } else { t.border }),
-+                    egui::StrokeKind::Inside,
-+                );
-+                paint_saved(ui, rect.shrink(8.0), saved, cache, &format!("saved-{what}{n}"));
-+                if crate::theme::hand(response).on_hover_text(label("Place saved {what}")).clicked() {
-+                    command = Some(use_id);
-+                    more = k.map(|k| (i, k, false));
-+                }
-+                if crate::icons::button(ui, "pencil", 26.0, false, &label("Change {what}")).clicked() {
-+                    command = Some(change_id);
-+                    more = k.map(|k| (i, k, false));
-+                }
-+                if crate::icons::button(ui, "x", 26.0, false, &label("Remove saved {what}")).clicked() {
-+                    match k {
-+                        Some(k) => more = Some((i, k, true)),
-+                        None => command = Some(remove_id),
-+                    }
-+                }
-+            });
-+            if on {
-+                ui.painter().set(wash, egui::Shape::rect_filled(row.response.rect.expand(3.0), CornerRadius::same(6), t.accent_soft));
-             }
--        });
--        if on {
--            ui.painter().set(wash, egui::Shape::rect_filled(row.response.rect.expand(3.0), CornerRadius::same(6), t.accent_soft));
-+            ui.add_space(4.0);
+-        shown.push(Slot { saved, what, use_id, change_id, remove_id, on: app.quick_tool == crate::QuickTool::Fill(tool) });
++        shown.push(Slot { saved, what, use_id, change_id, remove_id, on: app.quick_tool == crate::QuickTool::Fill(tool), more: None, n: String::new() });
++        // The further ones, numbered from 2. The armed tool places the one in use, so only its card is marked.
++        for (k, saved) in app.more_signatures[i].iter().enumerate() {
++            shown.push(Slot { saved, what, use_id, change_id, remove_id, on: false, more: Some((i, k)), n: format!(" {}", k + 2) });
 +        }
-+        // Another one: the signature pad's Apply keeps the one in use among the further ones and
-+        // arms the tool; Cancel leaves everything, the current tool included, as it was.
-+        if crate::widgets::ghost_button(ui, "plus", &label("Add {what}")).clicked() {
-+            app.signature_draft = SigDraft::new(i == 1, &app.comment_prefs.author);
-+            app.dialog = Some(crate::Dialog::Signature);
++        another.push((i, what));
+     }
+     if shown.is_empty() {
+         return command;
+@@ -582,7 +597,7 @@ pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp)
+     let keys: Vec<usize> = (0..shown.len()).collect();
+     let source = keyed(&keys, |k: &usize| *k);
+     let ctx_less_label = &label;
+-    // The grid places the actions of every tile; a tile never sets it. Two cards at most, in a panel body that
++    // The grid places the actions of every tile; a tile never sets it. A card per saved one, in a panel body that
+     // scrolls: the grid is as tall as its cards and owns no scroll.
+     let out = TileGrid::new(tl!("Saved signatures"))
+         .sizing(Sizing::Content)
+@@ -594,20 +609,60 @@ pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp)
+         .show_items(ui, &source, &mut |key, _| {
+             let slot = &shown[*key];
+             let saved = slot.saved;
+-            Tile::new(ctx_less_label("Use {what}", slot.what))
++            let named = |template: &str| ctx_less_label(template, slot.what) + &slot.n;
++            Tile::new(named("Use {what}"))
+                 .thumb(ThumbAspect::new(3, 1), move |cx, rect| {
+                     cx.with_draw(|draw| paint_signature(cx.painter.ctx(), draw, rect, saved, DataColor::new(cx.ink())));
+                 })
+-                .action_named(IconId::new("pencil"), CommandRef::new(slot.change_id), ctx_less_label("Change {what}", slot.what))
+-                .action_named(IconId::new("close"), CommandRef::new(slot.remove_id), ctx_less_label("Remove saved {what}", slot.what))
++                .action_named(IconId::new("pencil"), CommandRef::new(slot.change_id), named("Change {what}"))
++                .action_named(IconId::new("close"), CommandRef::new(slot.remove_id), named("Remove saved {what}"))
+         });
++    // A further card clicked: (row, index, removed), applied once nothing is borrowed. Using or
++    // changing one first swaps it with the one in use.
++    let mut more = None;
+     for event in out.response.events {
+-        command = match event {
+-            CollectionEvent::Activate(key) => shown.get(key).map(|s| s.use_id),
+-            CollectionEvent::Item(key, TilePartEvent::Action(0)) => shown.get(key).map(|s| s.change_id),
+-            CollectionEvent::Item(key, TilePartEvent::Action(1)) => shown.get(key).map(|s| s.remove_id),
+-            _ => command,
++        let (key, removed) = match event {
++            CollectionEvent::Activate(key) => {
++                command = shown.get(key).map(|s| s.use_id);
++                (key, false)
++            }
++            CollectionEvent::Item(key, TilePartEvent::Action(0)) => {
++                command = shown.get(key).map(|s| s.change_id);
++                (key, false)
++            }
++            CollectionEvent::Item(key, TilePartEvent::Action(1)) => match shown.get(key) {
++                Some(s) if s.more.is_some() => (key, true),
++                s => {
++                    command = s.map(|s| s.remove_id);
++                    continue;
++                }
++            },
++            _ => continue,
+         };
++        if let Some((i, k)) = shown.get(key).and_then(|s| s.more) {
++            if removed {
++                command = None;
++            }
++            more = Some((i, k, removed));
++        }
++    }
++    // Another one: Apply on the empty pad keeps the one in use among the further ones and arms the
++    // tool; Cancel leaves everything as it was.
++    let mut add = None;
++    for (i, what) in another {
++        if craft::ui::buttons::Button::new(label("Add {what}", what)).icon(IconId::new("plus")).show(ui).clicked() {
++            add = Some(i == 1);
 +        }
 +    }
 +    if let Some((i, k, removed)) = more {
@@ -232,8 +296,10 @@ index c7e270fd..ff4f69d6 100644
 +            app.more_signatures[i].remove(k);
 +        } else if let Some(current) = if i == 0 { app.signature.as_mut() } else { app.initials.as_mut() } {
 +            std::mem::swap(current, &mut app.more_signatures[i][k]);
-         }
--        ui.add_space(4.0);
++        }
++    }
++    if let Some(initials) = add {
++        crate::dialogs::signature::open_another(app, initials);
      }
      command
  }

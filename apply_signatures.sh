@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Put "several saved signatures" into a PdfCraft checkout (patches/multi-signatures.patch): the
 # Fill & Sign panel keeps further signatures and initials beside the one in use, and clicking one
-# makes it the one placed. Settings stay readable by official builds, which keep the one in use.
+# makes it the one placed. The further ones go under `more_signatures` in config.toml's [signature]
+# table, which official builds keep untouched; on the first start, those an earlier patched build kept
+# in app.ron (key pdfcraft_more_signatures) are taken over.
 #
 # usage: apply_signatures.sh <pdfcraft checkout (a git clone)>
 # exit: 0 patched, 3 the official sources already keep several saved signatures, 1 failure.
@@ -9,8 +11,8 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 pdf="$(cd "$1" && pwd)"
-# The release the patch was written against (v0.19.0): its blobs let --3way merge newer releases.
-base=8c572792d6760bdc903d6f9a032e3e38e8f71cb8
+# The release the patch was written against (v0.23.1): its blobs let --3way merge newer releases.
+base=b4ac369611fa8433b657615135f913b1e7952cbd
 
 # Only this patch's own field: any other upstream design shows up as a loud --3way conflict.
 if grep -qw 'more_signatures' "$pdf/crates/ui-egui/src/lib.rs"; then
