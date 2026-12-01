@@ -41,6 +41,10 @@ jobs:
       exists: ${{ steps.pick.outputs.exists }}
       matrix: ${{ steps.pick.outputs.matrix }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: patch
+          persist-credentials: false
       - name: Pick the tag and the missing platforms
         id: pick
         env:
@@ -71,8 +75,15 @@ jobs:
           }
           # Named in the rebuild input: built again whatever is published.
           again() { [[ ",${INPUT_REBUILD// /}," == *",$1,"* ]]; }
+          # Windows built while the signatures patch did not apply (0.23.0, 0.23.1): once it applies,
+          # build it again. A patch that still fails costs this check, not an hourly rebuild.
+          lacks_signatures() {
+            gh release download "$tag" -R "$GITHUB_REPOSITORY" -p PATCHES-windows.txt -O - 2>/dev/null | grep -qx signatures && return 1
+            git clone -q --depth 1 --branch "$tag" https://github.com/storytold/pdfcraft "$RUNNER_TEMP/pdfcraft" &&
+              bash patch/apply_signatures.sh "$RUNNER_TEMP/pdfcraft" > /dev/null
+          }
           legs='[]'
-          if again windows || ! done_for windows "pdfcraft-$v-windows-x64.msi"; then
+          if again windows || ! done_for windows || lacks_signatures "pdfcraft-$v-windows-x64.msi"; then
             legs="$(jq -c '. + [{"os": "windows-latest", "platform": "windows", "targets": "x86_64-pc-windows-msvc", "artifact": "release-windows-x64", "binary": "target/x86_64-pc-windows-msvc/release/pdfcraft.exe"}]' <<<"$legs")"
           fi
           if again mac || ! done_for mac "pdfcraft-$v-macos-universal.dmg"; then
