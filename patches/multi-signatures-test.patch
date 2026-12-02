@@ -1,5 +1,5 @@
 diff --git a/crates/ui-egui/tests/it/fill_sign.rs b/crates/ui-egui/tests/it/fill_sign.rs
-index 78211f7d0a624c93c792f3726398210c6d95e244..4afd9d20ed2374d34061e19973fcfc94ba94a350 100644
+index 78211f7d0a624c93c792f3726398210c6d95e244..4c64178c2ce6b3425187a7eef9b93c45b4777d49 100644
 --- a/crates/ui-egui/tests/it/fill_sign.rs
 +++ b/crates/ui-egui/tests/it/fill_sign.rs
 @@ -972,6 +972,60 @@ fn saved_signature_cards_remove_and_add_without_changing_the_document() {
@@ -63,3 +63,33 @@ index 78211f7d0a624c93c792f3726398210c6d95e244..4afd9d20ed2374d34061e19973fcfc94
  #[test]
  fn long_typed_names_fit_the_placed_signature_and_keep_every_outline() {
      let text = "Alexandria Catherine Elizabeth Montgomery-Wellington";
+@@ -2917,3 +2971,29 @@ fn fill_sign_enter_adds_lines_outside_click_commits_and_escape_cancels() {
+     assert_eq!(unchanged(&h), before, "Escape cancels without writing");
+     assert_eq!(items(&h), [("FreeText".to_owned(), Some(text.to_owned()))]);
+ }
++
++#[test]
++fn many_saved_signatures_are_low_cards_the_wheel_over_them_scrolls_to() {
++    let typed = |t: &str| SavedSig::Typed(t.into());
++    let mut h = harness();
++    h.state_mut().signature = Some(typed("One"));
++    h.state_mut().more_signatures[0] = (2..=7).map(|k| typed(&format!("Signature {k}"))).collect();
++    h.state_mut().left = pdfcraft_ui_egui::LeftPanel::Tool("fill_sign");
++    h.state_mut().set_left_open(true);
++    h.run_steps(4);
++    let card = h.get_by_label("Use signature").rect();
++    assert!(card.width() > 2.0 * card.height(), "a card is as low as a signature: {card:?}");
++    assert!(h.query_by_label("Use signature 7").is_none(), "the last card starts out of view");
++    h.hover_at(card.center());
++    for _ in 0..10 {
++        h.event(egui::Event::MouseWheel {
++            unit: egui::MouseWheelUnit::Line,
++            delta: egui::vec2(0.0, -3.0),
++            phase: egui::TouchPhase::Move,
++            modifiers: egui::Modifiers::NONE,
++            source: egui::MouseWheelSource::Unknown,
++        });
++        h.run_steps(2);
++    }
++    assert!(h.query_by_label("Use signature 7").is_some(), "the wheel over the cards reaches the last one");
++}

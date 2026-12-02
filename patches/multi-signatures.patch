@@ -12,7 +12,7 @@ index 56a1b9c85aedbaae4bc6f48e0e327db5124c0425..e82c9789f004f9280dff54e6f5e3793b
              comment_props: None,
              redact_prefs: RedactPrefs::default(),
 diff --git a/crates/ui-egui/src/app/prefs.rs b/crates/ui-egui/src/app/prefs.rs
-index 2c53ba1b2a63daa5251a329437ae26a7082f3f1a..02706db4a97d02ea0a599a0b2119f89c00266fa7 100644
+index 2c53ba1b2a63daa5251a329437ae26a7082f3f1a..849bb0479885ee7b62dbb94da4f93579b740ccbc 100644
 --- a/crates/ui-egui/src/app/prefs.rs
 +++ b/crates/ui-egui/src/app/prefs.rs
 @@ -234,6 +234,16 @@ impl PdfCraftApp {
@@ -32,16 +32,13 @@ index 2c53ba1b2a63daa5251a329437ae26a7082f3f1a..02706db4a97d02ea0a599a0b2119f89c
              sign_graphic: Some(self.sign_graphic.clone()),
              // macOS Keychain and Windows store identities are read from their OS key stores each time.
              digital_ids: Some(
-@@ -621,6 +631,22 @@ impl PdfCraftApp {
+@@ -621,6 +631,19 @@ impl PdfCraftApp {
              self.signature = slots.signature;
              self.initials = slots.initials;
          }
 +        // Never saved by a 0.23 build with this patch: take the ones an earlier one kept in app.ron.
 +        let more = match &s.more_signatures {
-+            Some(pairs) => [
-+                pairs.iter().filter_map(|p| p.signature.clone()).collect(),
-+                pairs.iter().filter_map(|p| p.initials.clone()).collect(),
-+            ],
++            Some(pairs) => [pairs.iter().filter_map(|p| p.signature.clone()).collect(), pairs.iter().filter_map(|p| p.initials.clone()).collect()],
 +            None => settings::legacy_more_signatures().unwrap_or_default(),
 +        };
 +        self.more_signatures = more.map(|list| list.into_iter().filter(crate::fill_sign::is_usable).collect());
@@ -173,9 +170,18 @@ index f5fbb80137e02a1527705b2ff54f39d4dec02b20..6ebdb9970b1aaf398b0ad9d5279affd9
      pub sign_graphic: sign_ui::SignGraphic,
      /// The Comment Properties dialog, while it is open.
 diff --git a/crates/ui-egui/src/tools/fill_sign.rs b/crates/ui-egui/src/tools/fill_sign.rs
-index 893c8c05af8edf32c13679e40f9d9f9c366d5852..1917aeb54b4927cf8c28411c00adc86df481d07d 100644
+index 893c8c05af8edf32c13679e40f9d9f9c366d5852..645182d3a77ce0506785996b4cc5dd53565eb6ff 100644
 --- a/crates/ui-egui/src/tools/fill_sign.rs
 +++ b/crates/ui-egui/src/tools/fill_sign.rs
+@@ -14,7 +14,7 @@ use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, SelectM
+ use craft::ui::list::ThumbAspect;
+ use craft::ui::primitives::Draw;
+ use craft::ui::style::DataColor;
+-use craft::ui::tile_grid::{Tile, TileActionPlace, TileGrid, TilePartEvent};
++use craft::ui::tile_grid::{CaptionPlace, Tile, TileActionPlace, TileGrid, TilePartEvent};
+ use egui::Pos2;
+ use pdfcraft_engine::{BorderShape, Edit, FillMark, NewAnnotation, Rgb, Shape, Style};
+ use pdfcraft_render::{DocInfo, PageInfo};
 @@ -278,8 +278,13 @@ pub fn legacy_signatures(v: &serde_json::Value) -> SignatureSettings {
      slots
  }
@@ -191,7 +197,17 @@ index 893c8c05af8edf32c13679e40f9d9f9c366d5852..1917aeb54b4927cf8c28411c00adc86d
      let (kind, value) = v.as_object()?.iter().next()?;
      match kind.as_str() {
          "Drawn" => legacy_drawn(value),
-@@ -554,6 +559,10 @@ struct Slot<'a> {
+@@ -546,6 +551,9 @@ impl CanvasTool for FillSignTool<'_> {
+     }
+ }
+ 
++/// The signature cards in view before the grid scrolls (pdfcraft-stampa).
++const SHOWN_SIGNATURE_ROWS: u16 = 4;
++
+ /// One saved slot of the signature cards: what it holds and the commands it runs.
+ struct Slot<'a> {
+     saved: &'a SavedSignature,
+@@ -554,6 +562,10 @@ struct Slot<'a> {
      change_id: &'static str,
      remove_id: &'static str,
      on: bool,
@@ -202,7 +218,7 @@ index 893c8c05af8edf32c13679e40f9d9f9c366d5852..1917aeb54b4927cf8c28411c00adc86d
  }
  
  /// Saved previews and add/remove controls, shared by the left panel and quick-tool picker. Returns
-@@ -566,14 +575,20 @@ pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp)
+@@ -566,14 +578,29 @@ pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp)
      ];
      let mut command = None;
      let mut shown = Vec::new();
@@ -216,7 +232,16 @@ index 893c8c05af8edf32c13679e40f9d9f9c366d5852..1917aeb54b4927cf8c28411c00adc86d
              continue;
          };
 -        shown.push(Slot { saved, what, use_id, change_id, remove_id, on: app.quick_tool == crate::QuickTool::Fill(tool) });
-+        shown.push(Slot { saved, what, use_id, change_id, remove_id, on: app.quick_tool == crate::QuickTool::Fill(tool), more: None, n: String::new() });
++        shown.push(Slot {
++            saved,
++            what,
++            use_id,
++            change_id,
++            remove_id,
++            on: app.quick_tool == crate::QuickTool::Fill(tool),
++            more: None,
++            n: String::new(),
++        });
 +        // The further ones, numbered from 2. The armed tool places the one in use, so only its card is marked.
 +        for (k, saved) in app.more_signatures[i].iter().enumerate() {
 +            shown.push(Slot { saved, what, use_id, change_id, remove_id, on: false, more: Some((i, k)), n: format!(" {}", k + 2) });
@@ -225,16 +250,25 @@ index 893c8c05af8edf32c13679e40f9d9f9c366d5852..1917aeb54b4927cf8c28411c00adc86d
      }
      if shown.is_empty() {
          return command;
-@@ -582,7 +597,7 @@ pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp)
+@@ -582,32 +609,74 @@ pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp)
      let keys: Vec<usize> = (0..shown.len()).collect();
      let source = keyed(&keys, |k: &usize| *k);
      let ctx_less_label = &label;
 -    // The grid places the actions of every tile; a tile never sets it. Two cards at most, in a panel body that
-+    // The grid places the actions of every tile; a tile never sets it. A card per saved one, in a panel body that
-     // scrolls: the grid is as tall as its cards and owns no scroll.
+-    // scrolls: the grid is as tall as its cards and owns no scroll.
++    // The grid places the actions of every tile; a tile never sets it. A card per saved one, as wide and low as a
++    // signature (pdfcraft-stampa): past a few cards the grid scrolls them itself, so the wheel over it reaches them all.
      let out = TileGrid::new(tl!("Saved signatures"))
          .sizing(Sizing::Content)
-@@ -594,20 +609,60 @@ pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp)
+-        .natural_height(true)
++        .aspect(3.0)
++        .caption(CaptionPlace::None)
++        .max_rows(SHOWN_SIGNATURE_ROWS)
+         .select(SelectMode::Single)
+         .activate(ActivateOn::Click)
+-        .action_place(TileActionPlace::Band)
++        .action_place(TileActionPlace::Corner)
+         .selection(Bind::bound(&mut selection))
          .show_items(ui, &source, &mut |key, _| {
              let slot = &shown[*key];
              let saved = slot.saved;
